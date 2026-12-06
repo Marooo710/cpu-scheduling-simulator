@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CPU Scheduling Lab</title>
+<style>
+:root { color-scheme: dark; font: 16px system-ui; color: #e8f2ff; background: #0b1221; }
+body { width: min(1120px, 94%); margin: 2.5rem auto; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); margin-bottom: .35rem; color: #8bd8ff; }
+h2 { margin-top: 0; font-size: 1.25rem; }
+p { color: #b8cbe3; }
+section, details { margin: 1rem 0; padding: 1.2rem; border: 1px solid #31425e; border-radius: 14px; background: #14233a; }
+.controls { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; margin: .8rem 0; }
+label { display: grid; gap: .35rem; }
+button, input, select { font: inherit; color: inherit; border: 1px solid #56708e; border-radius: 7px; padding: .45rem .6rem; background: #0b1221; }
+button { cursor: pointer; }
+button:disabled { opacity: .6; cursor: wait; }
+.primary { background: #8bd8ff; color: #071625; border-color: #8bd8ff; font-weight: 700; }
+:focus-visible { outline: 2px solid #8bd8ff; outline-offset: 2px; }
+.scroll { overflow: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; white-space: nowrap; }
+th, td { padding: .4rem .5rem; border-bottom: 1px solid #31425e; }
+td input { width: 5rem; }
+td:first-child input { width: 8rem; }
+.timeline { display: flex; width: 100%; height: 2.7rem; margin-top: .65rem; border-radius: 6px; overflow: hidden; }
+.segment { min-width: 0; overflow: hidden; text-overflow: clip; white-space: nowrap; text-align: center; padding-top: .6rem; box-sizing: border-box; color: #071625; font-weight: 700; }
+.ticks { display: flex; justify-content: space-between; color: #b8cbe3; padding: .4rem 0; }
+#status[data-error=true] { color: #ffacb8; }
+summary { cursor: pointer; font-weight: 700; }
+</style>
+<script defer src="/python/pyodide.js"></script>
+</head>
+<body>
+<header>
+  <h1>CPU Scheduling Lab</h1>
+  <p>Configure processes, view the CPU timeline, and compare all six scheduling algorithms.</p>
+</header>
+<form id="setup">
+<section>
+  <h2>Process setup</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Process ID</th><th>Arrival time</th><th>Burst time</th><th>Priority</th><th>Actions</th></tr></thead>
+    <tbody id="processes"></tbody>
+  </table></div>
+  <div class="controls">
+    <button type="button" id="add">Add process</button>
+    <button type="button" id="sample" disabled>Load sample</button>
+    <button type="button" id="reset">Reset to one process</button>
+  </div>
+  <p>Priority 1 is highest. All times are whole units.</p>
+  <div class="controls">
+    <label>Algorithm <select id="algorithm"></select></label>
+    <label>Round Robin quantum <input id="quantum" type="number" min="1" max="1000" value="2" required></label>
+    <button class="primary" id="run" disabled>Run simulation</button>
+  </div>
+  <p id="status" role="status" aria-live="polite">Loading the Python scheduler…</p>
+</section>
+</form>
+<div id="results" hidden>
+<section>
+  <h2 id="result-title">Simulation</h2>
+  <div class="scroll"><table id="metrics"></table></div>
+  <h3>Gantt chart</h3>
+  <div id="gantt" class="timeline" aria-label="CPU execution timeline"></div>
+  <div class="ticks"><span>0</span><span id="end-time"></span></div>
+  <details><summary>View timeline segments</summary><div class="scroll"><table id="segments"></table></div></details>
+  <h3>Per-process results</h3>
+  <div class="scroll"><table id="results-table"></table></div>
+  <div class="controls"><button id="download-results">Download process metrics CSV</button></div>
+</section>
+<section>
+  <h2>Algorithm comparison</h2>
+  <label>Chart metric <select id="metric"></select></label>
+  <canvas id="comparison-chart" height="280" style="width:100%" role="img" aria-label="Comparison chart. The values are also shown in the table below."></canvas>
+  <div class="scroll"><table id="comparison"></table></div>
+  <div class="controls"><button id="download-comparison">Download comparison CSV</button></div>
+</section>
+</div>
+<details>
+  <summary>Learn the algorithms</summary>
+  <dl>
+    <dt>FCFS</dt><dd>Runs processes in arrival order.</dd>
+    <dt>SJF</dt><dd>Chooses the shortest burst among processes ready to run.</dd>
+    <dt>SRTF</dt><dd>Runs the process with the shortest remaining time, switching when a shorter process becomes ready.</dd>
+    <dt>Non-preemptive priority</dt><dd>Chooses the highest-priority ready process and runs it to completion.</dd>
+    <dt>Preemptive priority</dt><dd>Switches when a higher-priority process arrives.</dd>
+    <dt>Round Robin</dt><dd>Cycles through ready processes using a fixed time quantum.</dd>
+  </dl>
+</details>
+<script type="module">
+const get = id => document.getElementById(id);
+let python;
+let samples = [];
+let comparisons = [];
+const number = value => Number.isInteger(value) ? value : value.toFixed(3);
+
+function addRow({pid, arrival, burst, priority}) {
+  const row = get('processes').insertRow();
+  for (const [key, label, value, min, max] of [
+    ['pid', 'Process ID', pid], ['arrival', 'Arrival time', arrival, 0, 1000],
+    ['burst', 'Burst time', burst, 1, 1000], ['priority', 'Priority', priority, 1, 100]
+  ]) {
+    const input = document.createElement('input');
+    input.type = min === undefined ? 'text' : 'number';
+    if (min !== undefined) { input.min = min; input.max = max; }
+    input.name = key;
+    input.value = value;
+    input.required = true;
+    input.setAttribute('aria-label', label);
+    row.insertCell().append(input);
+  }
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.textContent = 'Remove';
+  remove.addEventListener('click', () => row.remove());
+  row.insertCell().append(remove);
+}
+
+function setRows(rows) {
+  get('processes').replaceChildren();
+  rows.forEach(addRow);
+}
+
+function setStatus(message, error = false) {
+  get('status').textContent = message;
+  get('status').dataset.error = error;
+}
+
+function table(id, rows) {
+  const target = get(id);
+  target.replaceChildren();
+  const header = target.createTHead().insertRow();
+  for (const name of Object.keys(rows[0])) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = name;
+    header.append(cell);
+  }
+  const body = target.createTBody();
+  for (const values of rows) {
+    const row = body.insertRow();
+    for (const value of Object.values(values)) {
+      row.insertCell().textContent = typeof value === 'number' ? number(value) : value;
+    }
+  }
+}
+
+function download(filename, rows) {
+  const csvCell = value => {
+    const text = String(value);
+    const safe = typeof value === 'string' && /^[\s]*[=+@-]/.test(text) ? "'" + text : text;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  };
+  const csv = [Object.keys(rows[0]), ...rows.map(Object.values)].map(row => row.map(csvCell).join(',')).join('\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function drawComparison() {
+  if (!comparisons.length || get('results').hidden) return;
+  const canvas = get('comparison-chart');
+  const width = canvas.clientWidth;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = width * ratio;
+  canvas.height = 280 * ratio;
+  canvas.style.height = '280px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  ctx.font = '13px system-ui';
+  const key = get('metric').value;
+  const maximum = Math.max(1, ...comparisons.map(row => row[key]));
+  const labels = ['FCFS', 'SJF', 'SRTF', 'Priority', 'Preemptive priority', 'Round Robin'];
+  comparisons.forEach((row, index) => {
+    const y = 20 + index * 43;
+    ctx.fillStyle = '#b8cbe3';
+    ctx.fillText(labels[index], 0, y + 16);
+    const bar = (width - 190) * row[key] / maximum;
+    ctx.fillStyle = '#70c9fc';
+    ctx.fillRect(117, y, bar, 22);
+    ctx.fillStyle = '#e8f2ff';
+    ctx.fillText(number(row[key]), 122 + bar, y + 16);
+  });
+}
+
+function render(result, all) {
+  get('result-title').textContent = result.algorithm;
+  table('metrics', [result.stats]);
+  table('results-table', result.rows);
+  table('segments', result.timeline.map(({pid, start, end}) => ({Process:pid, Start:start, End:end})));
+  const colors = ['#70c9fc', '#bda1ff', '#57dbc0', '#ffc575', '#ff93b4', '#b2e889'];
+  const ids = [...new Set(result.rows.map(row => row.Process))];
+  const total = result.stats['Total Time'];
+  get('end-time').textContent = total + ' units';
+  get('gantt').replaceChildren(...result.timeline.map(({pid,start,end}) => {
+    const bar = document.createElement('span');
+    bar.className = 'segment';
+    bar.style.flex = `0 0 ${(end-start) / total * 100}%`;
+    bar.style.background = pid === 'IDLE' ? '#8b9db5' : colors[ids.indexOf(pid) % colors.length];
+    bar.title = `${pid} (${start}–${end})`;
+    if ((end-start) / total >= .04) bar.textContent = pid;
+    return bar;
+  }));
+  comparisons = all.map(item => ({Algorithm:item.algorithm, ...item.stats}));
+  table('comparison', comparisons);
+  if (!get('metric').options.length)
+    Object.keys(result.stats).forEach(metric => get('metric').add(new Option(metric)));
+  get('download-results').onclick = () => download('process_metrics.csv', result.rows);
+  get('download-comparison').onclick = () => download('algorithm_comparison.csv', comparisons);
+  get('results').hidden = false;
+  drawComparison();
+}
+
+get('add').onclick = () => {
+  const ids = new Set([...get('processes').querySelectorAll('[name=pid]')].map(input => input.value.trim()));
+  if (ids.size >= 30 || get('processes').rows.length >= 30) {
+    setStatus('Maximum 30 processes supported.', true);
+    return;
+  }
+  let next = 1;
+  while (ids.has('P' + next)) next++;
+  addRow({pid:'P' + next, arrival:0, burst:1, priority:1});
+};
+get('reset').onclick = () => setRows([{pid:'P1', arrival:0, burst:1, priority:1}]);
+get('sample').onclick = () => setRows(samples);
+get('metric').onchange = drawComparison;
+window.addEventListener('resize', drawComparison);
+
+get('setup').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!python) return;
+  const rows = [...get('processes').rows].map(row => {
+    const [pid, arrival, burst, priority] = [...row.querySelectorAll('input')];
+    return {pid:pid.value.trim(), arrival:arrival.valueAsNumber, burst:burst.valueAsNumber, priority:priority.valueAsNumber};
+  });
+  python.globals.set('request_json', JSON.stringify({rows, algorithm:get('algorithm').value, quantum:get('quantum').valueAsNumber}));
+  const response = JSON.parse(python.runPython('schedule_request(request_json)'));
+  if (response.error) {
+    get('results').hidden = true;
+    setStatus(response.error, true);
+    return;
+  }
+  render(response.result, response.all);
+  setStatus('Simulation complete.');
+});
+
+try {
+  const response = await fetch('/scheduler.py');
+  if (!response.ok) throw new Error('Scheduler could not be loaded');
+  python = await window.loadPyodide({indexURL:'/python/'});
+  python.FS.writeFile('scheduler.py', await response.text());
+  const initial = JSON.parse(python.runPython(`
+from dataclasses import asdict
+import json
+from scheduler import ALGORITHMS, SAMPLE_PROCESSES, Process, compare_all
+
+def schedule_request(request_json):
+    request = json.loads(request_json)
+    try:
+        all_results = compare_all([Process(**row) for row in request["rows"]], request["quantum"])
+        return json.dumps({"all": all_results, "result": all_results[ALGORITHMS.index(request["algorithm"])]})
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+
+json.dumps({"algorithms": ALGORITHMS, "samples": [asdict(p) for p in SAMPLE_PROCESSES]})
+`));
+  initial.algorithms.forEach(name => get('algorithm').add(new Option(name)));
+  get('algorithm').selectedIndex = 4;
+  samples = initial.samples;
+  setRows(samples);
+  get('sample').disabled = false;
+  get('run').disabled = false;
+  get('setup').requestSubmit();
+} catch (error) {
+  console.error(error);
+  setStatus('The Python scheduler could not start. Reload this page to try again.', true);
+}
+</script>
+</body>
+</html>

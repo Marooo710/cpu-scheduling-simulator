@@ -1,0 +1,10 @@
+{
+  "name": "cpu-scheduling-simulator",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "pyodide": "0.29.4"
+  }
+}
